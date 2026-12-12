@@ -1,2036 +1,476 @@
 package com.goldenminute.app
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
-import android.location.LocationManager
-import androidx.compose.ui.platform.LocalContext
-import android.Manifest
-import android.app.Activity
-import android.content.pm.PackageManager
-import androidx.core.content.ContextCompat
-import android.bluetooth.BluetoothAdapter
-import android.bluetooth.BluetoothClass
-import android.bluetooth.BluetoothDevice
-import android.bluetooth.BluetoothServerSocket
-import java.util.UUID
 import android.content.Intent
-import android.content.ActivityNotFoundException
-import android.content.BroadcastReceiver
-import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.location.Location
-import android.net.ConnectivityManager
-import android.net.Network
-import android.net.NetworkCapabilities
-import android.net.NetworkRequest
+import android.location.LocationListener
+import android.location.LocationManager
 import android.net.Uri
 import android.os.Build
-import android.speech.RecognizerIntent
-import kotlin.concurrent.thread
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.runtime.LaunchedEffect
-import kotlinx.coroutines.delay
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.speech.tts.TextToSpeech
+import android.media.AudioAttributes
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.*
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.Place
-import androidx.compose.material.icons.filled.Favorite
-import androidx.compose.material.icons.filled.List
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Phone
-import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.Bluetooth
-import androidx.compose.material.icons.filled.Warning
-import androidx.compose.material.icons.filled.Notifications
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.goldenminute.app.ui.theme.GoldenMinuteTheme
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.util.Locale
+import java.util.UUID
+import kotlin.math.sqrt
 
-
+private val Navy = Color(0xFF080F1C)
+private val Slate = Color(0xFF131D2D)
+private val Teal = Color(0xFF64E7D6)
+private val Red = Color(0xFFF43F5E)
+private val Muted = Color(0xFFA5B4C8)
+private val Green = Color(0xFF133839)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
         setContent {
-            GoldenMinuteTheme {
-                GoldenMinuteHome()
-            }
+            MaterialTheme(colorScheme = darkColorScheme(primary=Red, onPrimary=Color.White,
+                secondary=Teal, onSecondary=Navy, background=Navy, surface=Slate,
+                onSurface=Color(0xFFF1F5F9), onBackground=Color(0xFFF1F5F9),
+                surfaceVariant=Green, onSurfaceVariant=Muted)) { EssentialHome(this) }
         }
     }
 }
 
+private fun allowed(c: Context, permission: String) = ContextCompat.checkSelfPermission(c, permission) == PackageManager.PERMISSION_GRANTED
+private fun validPhone(phone: String) = phone.matches(Regex("\\+?[0-9]{7,15}"))
+private fun ageMs(location: Location) = ((SystemClock.elapsedRealtimeNanos()-location.elapsedRealtimeNanos)/1_000_000L).coerceAtLeast(0L)
+private fun freshFix(location: Location?) = location != null && ageMs(location) <= 30_000L
+private fun locationText(location: Location?): String {
+    if (location == null) return "Location not yet available."
+    val age = ageMs(location)/1000
+    val accuracy = if(location.hasAccuracy()) "±${location.accuracy.toInt()} m" else "unknown accuracy"
+    val coords = String.format(Locale.US,"%.6f, %.6f",location.latitude,location.longitude)
+    return "$coords • $accuracy\n${if(age>30) "Last known" else "Recent fix"} • ${age}s old\nhttps://maps.google.com/?q=${location.latitude},${location.longitude}"
+}
+
+@Composable private fun Panel(color: Color=Slate, content: @Composable ColumnScope.()->Unit) {
+    Card(modifier=Modifier.fillMaxWidth(),shape=RoundedCornerShape(22.dp),colors=CardDefaults.cardColors(containerColor=color)) {
+        Column(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(10.dp),content=content)
+    }
+}
+
+@SuppressLint("MissingPermission")
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun GoldenMinuteHome() {
-    var currentTab by remember { mutableStateOf("Home") }
-    var sosActivated by remember { mutableStateOf(false) }
-    var showCprGuidance by remember { mutableStateOf(false) }
-    var showOfflineSos by remember { mutableStateOf(false) }
-    var currentLocation by remember { mutableStateOf("Location not captured") }
-
-    val context = LocalContext.current
-    val prefs = remember {
-        context.getSharedPreferences("golden_minute_prefs", Context.MODE_PRIVATE)
+@Composable private fun EssentialHome(activity: MainActivity) {
+    val c = LocalContext.current
+    val prefs = remember { c.getSharedPreferences("golden_minute_prefs",Context.MODE_PRIVATE) }
+    val mesh = remember { GoldenMesh(c.applicationContext) }
+    val speech = remember { EmergencySpeech(c.applicationContext) }
+    val sms = remember { EmergencySms(c.applicationContext) }
+    val camera = remember { c.getSystemService(Context.CAMERA_SERVICE) as CameraManager }
+    @Suppress("DEPRECATION") val vibrator = remember { c.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator }
+    var contact by remember { mutableStateOf("") }
+    var savedContacts by remember { mutableStateOf(
+        (prefs.getString("trusted_contacts", prefs.getString("contact_phone", "")) ?: "")
+            .split(',', '\n', ';').map { it.trim() }.filter(::validPhone).distinct().take(10)
+    ) }
+    var demo by remember { mutableStateOf(prefs.getBoolean("training_mode", true)) }
+    var armed by remember { mutableStateOf(false) }
+    var foreground by remember { mutableStateOf(true) }
+    var page by remember { mutableStateOf("Home") }
+    var countdown by remember { mutableStateOf(-1) }
+    var cause by remember { mutableStateOf("") }
+    var active by remember { mutableStateOf<RescueIncident?>(null) }
+    var signals by remember { mutableStateOf(false) }
+    var light by remember { mutableStateOf(false) }
+    var vibration by remember { mutableStateOf(false) }
+    var location by remember { mutableStateOf<Location?>(null) }
+    var locationStatus by remember { mutableStateOf("Grant precise location and enable GPS.") }
+    var permissionEpoch by remember { mutableStateOf(0) }
+    var clock by remember { mutableStateOf(0L) }
+    var notice by remember { mutableStateOf("") }
+    var aidStep by remember { mutableStateOf(0) }
+    var pendingIsDemo by remember { mutableStateOf(true) }
+    var peerRecipients by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var locationFollowup by remember { mutableStateOf(false) }
+    var incidentContacts by remember { mutableStateOf<List<String>>(emptyList()) }
+    var silentIncident by remember { mutableStateOf(false) }
+    var manualIncident by remember { mutableStateOf(false) }
+    var callStatus by remember { mutableStateOf("") }
+    var confirmCancelQueue by remember { mutableStateOf(false) }
+    var autoRequestedPeers by remember { mutableStateOf<Set<String>>(emptySet()) }
+    fun saveContacts(numbers: List<String>) {
+        savedContacts = numbers
+        prefs.edit().putString("trusted_contacts", numbers.joinToString(","))
+            .putString("contact_phone", numbers.firstOrNull() ?: "").apply()
     }
-    var savedContactName by remember {
-        mutableStateOf(prefs.getString("contact_name", "") ?: "")
+    val allPermissions = remember { (requiredMeshPermissions().toList()+listOf(Manifest.permission.CAMERA,Manifest.permission.SEND_SMS,Manifest.permission.READ_PHONE_STATE)).distinct().toTypedArray() }
+    val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { permissionEpoch++ }
+    val smsPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        permissionEpoch++
+        notice = if (granted) "SMS permission granted. You can now send a test SMS." else "SMS permission denied. Allow SMS in Android Settings > Apps > GoldenMinute > Permissions."
     }
-    var savedContactPhone by remember {
-        mutableStateOf(prefs.getString("contact_phone", "") ?: "")
+    fun stopSignals() {
+        signals=false
+        runCatching { vibrator.cancel() }; vibration=false
+        runCatching { camera.cameraIdList.forEach { id -> if(camera.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE)==true) camera.setTorchMode(id,false) } }
+        light=false; speech.stop()
     }
-
-    var showSetContactDialog by remember { mutableStateOf(false) }
-    var contactNameInput by remember { mutableStateOf("") }
-    var contactPhoneInput by remember { mutableStateOf("") }
-    var contactError by remember { mutableStateOf<String?>(null) }
-
-    val emergencyContactDisplay = remember(savedContactName, savedContactPhone) {
-        if (savedContactPhone.isBlank()) {
-            "No emergency contact set"
-        } else if (savedContactName.isBlank()) {
-            savedContactPhone
-        } else {
-            "$savedContactName ($savedContactPhone)"
+    fun startSignals() {
+        if(signals) return
+        signals=true
+        light=runCatching { val id=camera.cameraIdList.first { camera.getCameraCharacteristics(it).get(CameraCharacteristics.FLASH_INFO_AVAILABLE)==true }; camera.setTorchMode(id,true); true }.getOrDefault(false)
+        vibration=runCatching { if(!vibrator.hasVibrator()) false else { if(Build.VERSION.SDK_INT>=26) vibrator.vibrate(VibrationEffect.createWaveform(longArrayOf(0,600,600),0)) else { @Suppress("DEPRECATION") vibrator.vibrate(longArrayOf(0,600,600),0) }; true } }.getOrDefault(false)
+    }
+    fun trigger(reason: String, test: Boolean=demo, manual: Boolean=false, silent: Boolean=false) {
+        if(countdown>=0 || active!=null) return
+        cause=reason; pendingIsDemo=test; manualIncident=manual; silentIncident=silent
+        callStatus=""; countdown=3; page="Home"
+        if (silent) { stopSignals(); mesh.stop() }
+        else {
+            startSignals()
+            speech.speak(if(test) "Training alert. Are you safe?" else "Emergency alert. Cancel if you are safe.")
         }
     }
-
-    var showIncidentReport by remember { mutableStateOf(false) }
-    var showNoContactAlert by remember { mutableStateOf(false) }
-    var queuedSosStatus by remember {
-        mutableStateOf(prefs.getString("queued_sos_status", "") ?: "")
+    fun cancel() { countdown=-1; stopSignals(); silentIncident=false; manualIncident=false }
+    // Explicit emergency calling remains available even when training mode is on.
+    // The system dialer, not this third-party app, places the emergency call.
+    fun open112() {
+        runCatching { activity.startActivity(Intent(Intent.ACTION_DIAL,Uri.parse("tel:112"))) }
+            .onSuccess { callStatus="112 dialer opened — press Call to connect." }
+            .onFailure { callStatus="Unable to open dialer. Use the phone's emergency calling screen."; notice=callStatus }
     }
-    var showQueuedSosDialog by remember { mutableStateOf(false) }
-
-    var showBluetoothRelayDialog by remember { mutableStateOf(false) }
-    var relayModeActive by remember { mutableStateOf(false) }
-    var bluetoothRelayState by remember { mutableStateOf("IDLE") }
-    var foundRelayDevices by remember { mutableStateOf<List<BluetoothDevice>>(emptyList()) }
-    var relayErrorMessage by remember { mutableStateOf("") }
-    var showAllBluetoothDevices by remember { mutableStateOf(false) }
-
-    var showOfflineSosReceived by remember { mutableStateOf(false) }
-    var receivedSosData by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
-
-    val bluetoothPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) { permissions ->
-        val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            permissions[Manifest.permission.BLUETOOTH_CONNECT] == true &&
-            permissions[Manifest.permission.BLUETOOTH_SCAN] == true
-        } else {
-            true
-        }
-        if (granted) {
-            checkAndStartBluetoothRelay(context) { state, msg, devices ->
-                bluetoothRelayState = state
-                relayErrorMessage = msg
-                foundRelayDevices = devices
-            }
-        } else {
-            bluetoothRelayState = "ERROR"
-            relayErrorMessage = "Bluetooth permissions denied."
-        }
-    }
-
-    LaunchedEffect(relayModeActive) {
-        if (relayModeActive) {
-            thread(start = true) {
-                try {
-                    val bluetoothAdapter = BluetoothAdapter.getDefaultAdapter()
-                    if (bluetoothAdapter != null && bluetoothAdapter.isEnabled) {
-                        @SuppressLint("MissingPermission")
-                        val serverSocket = bluetoothAdapter.listenUsingRfcommWithServiceRecord("GoldenMinuteRelay", GOLDENMINUTE_UUID)
-                        while (relayModeActive) {
-                            try {
-                                val socket = serverSocket?.accept()
-                                if (socket != null) {
-                                    val input = socket.inputStream
-                                    val buffer = ByteArray(2048)
-                                    val bytes = input.read(buffer)
-                                    if (bytes > 0) {
-                                        val payload = String(buffer, 0, bytes)
-                                        val parsedMap = parseSosPayload(payload)
-                                        receivedSosData = parsedMap
-                                        showOfflineSosReceived = true
-
-                                        try {
-                                            val output = socket.outputStream
-                                            output.write("ACK".toByteArray())
-                                            output.flush()
-                                        } catch (e: Exception) {}
-                                    }
-                                    socket.close()
-                                }
-                            } catch (e: Exception) {
-                                break
-                            }
-                        }
-                        try {
-                            serverSocket.close()
-                        } catch (e: Exception) {}
-                    }
-                } catch (e: Exception) {
-                    // ignore
-                }
-            }
-        }
-    }
-
+    fun startMesh() { if(meshPermissionsGranted(c)) mesh.start() else permissionLauncher.launch(allPermissions) }
+    fun endIncident() { active=null; mesh.stop(); autoRequestedPeers=emptySet(); peerRecipients=emptySet(); stopSignals(); silentIncident=false; manualIncident=false; callStatus=""; aidStep=0; page="Home" }
+    DisposableEffect(Unit) { onDispose { stopSignals(); speech.close(); mesh.stop() } }
+    DisposableEffect(permissionEpoch) { sms.observeSignal(); onDispose { sms.close() } }
+    // Fast retries while the activity process is alive, plus persisted Android JobScheduler fallback.
     LaunchedEffect(Unit) {
-        val connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val networkCallback = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                super.onAvailable(network)
-                val currentStatus = prefs.getString("queued_sos_status", "") ?: ""
-                if (currentStatus == "QUEUED") {
-                    prefs.edit().putString("queued_sos_status", "SENDING").apply()
-                    queuedSosStatus = "SENDING"
-
-                    val desc = prefs.getString("queued_voice", "") ?: ""
-                    val cls = prefs.getString("queued_classification", "") ?: ""
-                    val loc = prefs.getString("queued_location", "") ?: ""
-                    val phone = prefs.getString("queued_contact_phone", "") ?: ""
-                    val name = prefs.getString("queued_contact_name", "") ?: ""
-
-                    if (phone.isNotBlank()) {
-                        val messageText = "🚨 GOLDENMINUTE EMERGENCY ALERT (AUTO-SENT)\n\n" +
-                                "Description: $desc\n" +
-                                "Classification: $cls\n" +
-                                "Location: $loc\n" +
-                                "Contact: $name ($phone)"
-
-                        val intent = Intent(Intent.ACTION_SENDTO).apply {
-                            data = Uri.parse("smsto:$phone")
-                            putExtra("sms_body", messageText)
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        }
-                        try {
-                            context.startActivity(intent)
-                            prefs.edit().putString("queued_sos_status", "SENT").apply()
-                            queuedSosStatus = "SENT"
-                        } catch (e: Exception) {
-                            prefs.edit().putString("queued_sos_status", "QUEUED").apply()
-                            queuedSosStatus = "QUEUED"
-                        }
-                    } else {
-                        prefs.edit().putString("queued_sos_status", "QUEUED").apply()
-                        queuedSosStatus = "QUEUED"
-                    }
+        while(true) {
+            withContext(Dispatchers.IO) { runCatching { sms.tick() } }
+            sms.refresh()
+            delay(3000L)
+        }
+    }
+    DisposableEffect(activity) {
+        val observer=LifecycleEventObserver { _,event ->
+            if(event==Lifecycle.Event.ON_START) { foreground=true; permissionEpoch++; if(active?.fresh()==true && !silentIncident && meshPermissionsGranted(c) && !mesh.running) mesh.start() }
+            if(event==Lifecycle.Event.ON_STOP) {
+                foreground=false; armed=false; countdown=-1; stopSignals()
+                // Keep an active, verified SOS transfer alive while the system dialer is visible.
+                // Android may still suspend/kill this process; no background delivery guarantee.
+                if(active?.fresh()!=true || silentIncident) mesh.stop()
+            }
+        }
+        activity.lifecycle.addObserver(observer)
+        onDispose { activity.lifecycle.removeObserver(observer) }
+    }
+    DisposableEffect(armed,active!=null,countdown>=0) {
+        if(armed || active!=null || countdown>=0) activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        onDispose { activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+    }
+    // Real location updates, not a cached-coordinate-only lookup. Only while visible.
+    DisposableEffect(foreground,permissionEpoch) {
+        val lm=c.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+        val listener=object:LocationListener {
+            override fun onLocationChanged(fix:Location) {
+                val old=location
+                if(old==null || ageMs(old)>10000L || (ageMs(fix)<=ageMs(old) && (!old.hasAccuracy() || (fix.hasAccuracy() && fix.accuracy<=old.accuracy+10f)))) location=Location(fix)
+                locationStatus="Location updates active."
+            }
+            override fun onProviderEnabled(provider:String) { locationStatus="Provider enabled; waiting for fix." }
+            override fun onProviderDisabled(provider:String) { locationStatus="A location provider is disabled." }
+            @Deprecated("Legacy callback") override fun onStatusChanged(provider:String?,status:Int,extras:Bundle?) {}
+        }
+        if(foreground && (allowed(c,Manifest.permission.ACCESS_FINE_LOCATION)||allowed(c,Manifest.permission.ACCESS_COARSE_LOCATION))) {
+            var count=0
+            for(provider in listOf(LocationManager.GPS_PROVIDER,LocationManager.NETWORK_PROVIDER)) {
+                if(provider==LocationManager.GPS_PROVIDER && !allowed(c,Manifest.permission.ACCESS_FINE_LOCATION)) continue
+                runCatching { lm.requestLocationUpdates(provider,2000L,0f,listener,Looper.getMainLooper()); if(lm.isProviderEnabled(provider)) count++ }
+            }
+            locationStatus=if(count>0) "Waiting for fresh location…" else "Enable Location services."
+        }
+        onDispose { runCatching { lm.removeUpdates(listener) } }
+    }
+    LaunchedEffect(foreground) { while(foreground) { clock=SystemClock.elapsedRealtime(); delay(1000) } }
+    // Experimental phone-motion heuristic. No medical or crash diagnosis.
+    DisposableEffect(armed,foreground,demo) {
+        val manager=c.getSystemService(Context.SENSOR_SERVICE) as SensorManager
+        val sensor=manager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        var fallAt=-10000L; var last=-60000L
+        val listener=object:SensorEventListener {
+            override fun onAccuracyChanged(sensor:Sensor?,accuracy:Int) {}
+            override fun onSensorChanged(e:SensorEvent) {
+                if(e.values.size<3) return
+                val mag=sqrt(e.values.take(3).sumOf { (it*it).toDouble() })
+                val now=SystemClock.elapsedRealtime()
+                if(mag<3.0) fallAt=now
+                if(now-last>30000L && (mag>40.0 || (now-fallAt in 0L..1200L && mag>23.0))) {
+                    last=now; trigger("Possible fall or impact detected",demo)
                 }
             }
         }
-        val request = NetworkRequest.Builder()
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .build()
-        try {
-            connectivityManager.registerNetworkCallback(request, networkCallback)
-        } catch (e: Exception) {}
+        if(armed && foreground && sensor!=null) manager.registerListener(listener,sensor,SensorManager.SENSOR_DELAY_GAME)
+        if(armed && sensor==null) { armed=false; notice="Motion sensor unavailable. Use manual SOS." }
+        onDispose { manager.unregisterListener(listener) }
     }
-    var countdown by remember { mutableStateOf(0) }
-    var voiceText by remember { mutableStateOf("") }
-    val voiceLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        if (result.resultCode == Activity.RESULT_OK) {
-            val matches =
-                result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
-
-            voiceText = matches?.firstOrNull() ?: ""
-        }
-    }
-
-    val locationPermissionLauncher =
-        rememberLauncherForActivityResult(
-            ActivityResultContracts.RequestMultiplePermissions()
-        ) { permissions ->
-
-            val granted =
-                permissions[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
-                        permissions[Manifest.permission.ACCESS_COARSE_LOCATION] == true
-
-            if (granted) {
-                updateCurrentLocation(context) { loc ->
-                    currentLocation = loc
-                }
-            } else {
-                currentLocation = "Location permission denied"
-            }
-        }
-
-    LaunchedEffect(Unit) {
-        val hasFine = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
-        val hasCoarse = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
-        if (hasFine || hasCoarse) {
-            updateCurrentLocation(context) { loc ->
-                currentLocation = loc
-            }
-        } else {
-            locationPermissionLauncher.launch(
-                arrayOf(
-                    Manifest.permission.ACCESS_FINE_LOCATION,
-                    Manifest.permission.ACCESS_COARSE_LOCATION
-                )
-            )
-        }
-    }
+    // Exactly three displayed countdown seconds; cancellation stops the attention signals.
     LaunchedEffect(countdown) {
-        if (countdown > 0) {
-            delay(1000)
-            countdown--
-
-            if (countdown == 0) {
-                sosActivated = true
+        if(countdown>0) { delay(1000); countdown-- }
+        else if(countdown==0) {
+            val fix=location
+            val i=RescueIncident(UUID.randomUUID().toString(),System.currentTimeMillis(),cause,
+                if(pendingIsDemo) "Demo location — no personal coordinates" else locationText(fix),pendingIsDemo)
+            active=i; countdown=-1; autoRequestedPeers=emptySet(); peerRecipients=emptySet(); locationFollowup=freshFix(fix); incidentContacts=savedContacts.toList()
+            if(i.demo) sms.demo(incidentContacts)
+            else {
+                // Keep the SOS concise; include an incident identifier and a timestamp if delayed.
+                val whenText=java.text.SimpleDateFormat("dd MMM HH:mm'Z'",Locale.US).apply { timeZone=java.util.TimeZone.getTimeZone("UTC") }.format(java.util.Date(i.created))
+                val reason=if(manualIncident) "Urgent help" else "Possible accident/fall"
+                val map=if(fix!=null) String.format(Locale.US,"%s GPS https://maps.google.com/?q=%.5f,%.5f",if(freshFix(fix)) "Recent" else "Last known",fix.latitude,fix.longitude) else "Location pending"
+                sms.send(incidentContacts,"GoldenMinute SOS ${i.id.take(8)} $whenText. $reason. $map. Please help.")
+            }
+            if(!silentIncident && meshPermissionsGranted(c)) runCatching {
+                if(!mesh.running) mesh.start()
+                if(mesh.connected.isNotEmpty()) { mesh.send(i); peerRecipients=mesh.connected.toSet() }
+            }.onFailure { notice="Nearby rescue unavailable. SMS and calling are separate." }
+            else if(!silentIncident && !meshPermissionsGranted(c)) notice="Nearby rescue needs permissions in Setup. SMS queue is independent."
+            aidStep=0; page=if(manualIncident) "Home" else "First Aid"
+            if(manualIncident && !silentIncident) {
+                if(i.demo) callStatus="Training — would open 112 dialer in live mode."
+                else open112()
             }
         }
     }
-
-    Scaffold(
-        modifier = Modifier.fillMaxSize(),
-        topBar = {
-            TopAppBar(
-                title = {
-                    Column {
-                        Text(
-                            text = "🛡 GoldenMinute",
-                            fontSize = 20.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            text = "Professional Emergency Copilot",
-                            fontSize = 11.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background
-                )
-            )
-        }
-    ) { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .padding(20.dp)
-                .verticalScroll(rememberScrollState()),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            Spacer(modifier = Modifier.height(10.dp))
-
-            Text(
-                text = "Are you in an emergency?",
-                fontSize = 20.sp,
-                fontWeight = FontWeight.SemiBold
-            )
-
-            Spacer(modifier = Modifier.height(20.dp))
-
-            if (countdown > 0) {
-                Text(
-                    text = "SOS activating in $countdown",
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                Spacer(modifier = Modifier.height(15.dp))
-            }
-
-            Button(
-                onClick = { countdown = 5 },
-                modifier = Modifier.size(170.dp),
-                shape = CircleShape,
-                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
-                elevation = ButtonDefaults.buttonElevation(defaultElevation = 8.dp)
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(text = "SOS", fontSize = 36.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onPrimary)
-                    Text(text = "TAP FOR HELP", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.8f))
-                }
-            }
-
-            Spacer(modifier = Modifier.height(25.dp))
-
-            if (voiceText.isNotEmpty()) {
-                            Card(
-                                modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
-                                shape = RoundedCornerShape(16.dp),
-                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
-                            ) {
-                                Column(modifier = Modifier.padding(16.dp)) {
-                                    Text(text = "🎙 You said:", fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Text(text = voiceText, fontSize = 14.sp)
-                                    Spacer(modifier = Modifier.height(8.dp))
-                                    Text(text = classifyEmergency(voiceText), fontSize = 16.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-                                }
-                            }
-                            Spacer(modifier = Modifier.height(10.dp))
-                        }
-
-                        if (queuedSosStatus == "QUEUED" || queuedSosStatus == "SENDING" || queuedSosStatus == "SENT") {
-                            Spacer(modifier = Modifier.height(10.dp))
-                            Card(
-                                modifier = Modifier.fillMaxWidth(),
-                                colors = CardDefaults.cardColors(
-                                    containerColor = when (queuedSosStatus) {
-                                        "SENT" -> MaterialTheme.colorScheme.primaryContainer
-                                        else -> MaterialTheme.colorScheme.errorContainer
-                                    }
-                                ),
-                                shape = RoundedCornerShape(16.dp)
-                            ) {
-                                Column(modifier = Modifier.padding(16.dp)) {
-                                    Text(
-                                        text = when (queuedSosStatus) {
-                                            "SENDING" -> "📡 SENDING SOS"
-                                            "SENT" -> "📡 SOS SENT"
-                                            else -> "📡 SOS QUEUED"
-                                        },
-                                        fontSize = 18.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = when (queuedSosStatus) {
-                                            "SENT" -> MaterialTheme.colorScheme.onPrimaryContainer
-                                            else -> MaterialTheme.colorScheme.onErrorContainer
-                                        }
-                                    )
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Text(
-                                        text = when (queuedSosStatus) {
-                                            "SENDING" -> "Sending SOS to emergency contact..."
-                                            "SENT" -> "SOS Sent / Delivery confirmed"
-                                            else -> "SOS QUEUED — Waiting for connectivity\nEmergency info saved securely on device."
-                                        },
-                                        fontSize = 14.sp,
-                                        color = when (queuedSosStatus) {
-                                            "SENT" -> MaterialTheme.colorScheme.onPrimaryContainer
-                                            else -> MaterialTheme.colorScheme.onErrorContainer
-                                        }
-                                    )
-                                    Spacer(modifier = Modifier.height(8.dp))
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Button(
-                                            onClick = { showQueuedSosDialog = true },
-                                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                                            modifier = Modifier.weight(1f)
-                                        ) {
-                                            Text("View Details")
-                                        }
-                                        if (queuedSosStatus != "SENT" && isNetworkAvailable(context)) {
-                                            Button(
-                                                onClick = {
-                                                    queuedSosStatus = "SENDING"
-                                                    prefs.edit().putString("queued_sos_status", "SENDING").apply()
-
-                                                    val desc = prefs.getString("queued_voice", voiceText) ?: voiceText
-                                                    val cls = prefs.getString("queued_classification", classifyEmergency(desc)) ?: classifyEmergency(desc)
-                                                    val loc = prefs.getString("queued_location", currentLocation) ?: currentLocation
-                                                    val phone = prefs.getString("queued_contact_phone", savedContactPhone) ?: savedContactPhone
-                                                    val name = prefs.getString("queued_contact_name", savedContactName) ?: savedContactName
-
-                                                    val messageText = "🚨 GOLDENMINUTE EMERGENCY ALERT\n\nDescription: $desc\nClassification: $cls\nLocation: $loc\nContact: $name ($phone)"
-                                                    val intent = Intent(Intent.ACTION_SENDTO).apply {
-                                                        data = Uri.parse("smsto:$phone")
-                                                        putExtra("sms_body", messageText)
-                                                    }
-                                                    try {
-                                                        context.startActivity(intent)
-                                                        queuedSosStatus = "SENT"
-                                                        prefs.edit().putString("queued_sos_status", "SENT").apply()
-                                                    } catch (e: ActivityNotFoundException) {
-                                                        queuedSosStatus = "QUEUED"
-                                                        prefs.edit().putString("queued_sos_status", "QUEUED").apply()
-                                                    }
-                                                },
-                                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
-                                                modifier = Modifier.weight(1f)
-                                            ) {
-                                                Text("Send Now")
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        EmergencyCard(
-                            title = "📍 GPS Location",
-                            description = currentLocation,
-                            onClick = {
-                                locationPermissionLauncher.launch(
-                                    arrayOf(
-                                        Manifest.permission.ACCESS_FINE_LOCATION,
-                                        Manifest.permission.ACCESS_COARSE_LOCATION
-                                    )
-                                )
-                                updateCurrentLocation(context) { loc -> currentLocation = loc }
-                            }
-                        )
-
-                        EmergencyCard(
-                            title = "🎙 Voice Emergency",
-                            description = "Speak your emergency and get offline guidance.",
-                            onClick = {
-                                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                                    putExtra(RecognizerIntent.EXTRA_PROMPT, "Describe your emergency")
-                                }
-                                voiceLauncher.launch(intent)
-                            }
-                        )
-
-                        EmergencyCard(
-                            title = "📞 Set Emergency Contact",
-                            description = if (emergencyContactDisplay == "No emergency contact set") "No emergency contact set. Tap to configure." else "Configured: $emergencyContactDisplay",
-                            onClick = {
-                                contactNameInput = savedContactName
-                                contactPhoneInput = savedContactPhone
-                                contactError = null
-                                showSetContactDialog = true
-                            }
-                        )
-
-                        EmergencyCard(
-                            title = "❤️ CPR Guidance",
-                            description = "Get step-by-step first-aid and CPR instructions.",
-                            onClick = { showCprGuidance = true }
-                        )
-
-                        EmergencyCard(
-                            title = if (relayModeActive) "🔵 Relay Mode (ACTIVE)" else "🔵 Relay Mode",
-                            description = if (relayModeActive) "Listening for incoming offline SOS relays..." else "Toggle to act as an offline SOS relay receiver.",
-                            onClick = {
-                                val adapter = BluetoothAdapter.getDefaultAdapter()
-                                if (adapter == null) {
-                                    relayErrorMessage = "Bluetooth unavailable. Unable to find an offline relay."
-                                    bluetoothRelayState = "ERROR"
-                                    showBluetoothRelayDialog = true
-                                } else if (!adapter.isEnabled) {
-                                    relayErrorMessage = "Bluetooth is disabled. Please turn on Bluetooth."
-                                    bluetoothRelayState = "ERROR"
-                                    showBluetoothRelayDialog = true
-                                } else {
-                                    relayModeActive = !relayModeActive
-                                    if (relayModeActive) {
-                                        val discoverableIntent = Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE).apply {
-                                            putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 300)
-                                        }
-                                        try { context.startActivity(discoverableIntent) } catch (e: Exception) {}
-                                    }
-                                }
-                            }
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(25.dp))
-            EmergencyCard(
-                title = "📍 GPS Location",
-                description = currentLocation,
-                onClick = {
-                    locationPermissionLauncher.launch(
-                        arrayOf(
-                            Manifest.permission.ACCESS_FINE_LOCATION,
-                            Manifest.permission.ACCESS_COARSE_LOCATION
-                        )
-                    )
-                    updateCurrentLocation(context) { loc ->
-                        currentLocation = loc
-                    }
-                }
-            )
-
-            EmergencyCard(
-                title = "🎙 Voice Emergency",
-                description = "Speak your emergency and get offline guidance.",
-                onClick = {
-                    val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                        putExtra(
-                            RecognizerIntent.EXTRA_LANGUAGE_MODEL,
-                            RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
-                        )
-                        putExtra(
-                            RecognizerIntent.EXTRA_PROMPT,
-                            "Describe your emergency"
-                        )
-                    }
-
-                    voiceLauncher.launch(intent)
-                }
-            )
-            if (voiceText.isNotEmpty()) {
-                Spacer(modifier = Modifier.height(10.dp))
-
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(16.dp)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp)
-                    ) {
-                        Text(
-                            text = "🎙 You said:",
-                            fontSize = 18.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-
-                        Spacer(modifier = Modifier.height(8.dp))
-
-                        Text(
-                            text = voiceText,
-                            fontSize = 16.sp
-                        )
-                        Spacer(modifier = Modifier.height(12.dp))
-
-                        Text(
-                            text = classifyEmergency(voiceText),
-                            fontSize = 20.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                }
-            }
-
-            EmergencyCard(
-                title = "📞 Set Emergency Contact",
-                description = if (emergencyContactDisplay == "No emergency contact set") {
-                    "No emergency contact set. Tap to configure."
-                } else {
-                    "Configured: $emergencyContactDisplay"
-                },
-                onClick = {
-                    contactNameInput = savedContactName
-                    contactPhoneInput = savedContactPhone
-                    contactError = null
-                    showSetContactDialog = true
-                }
-            )
-
-            EmergencyCard(
-                title = "❤️ CPR Guidance",
-                description = "Get step-by-step first-aid and CPR instructions.",
-                onClick = {
-                    showCprGuidance = true
-                }
-            )
-
-            if (queuedSosStatus == "QUEUED" || queuedSosStatus == "SENDING" || queuedSosStatus == "SENT") {
-                Spacer(modifier = Modifier.height(10.dp))
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(
-                        containerColor = when (queuedSosStatus) {
-                            "SENT" -> MaterialTheme.colorScheme.primaryContainer
-                            else -> MaterialTheme.colorScheme.errorContainer
-                        }
-                    ),
-                    shape = RoundedCornerShape(16.dp)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp)
-                    ) {
-                        Text(
-                            text = when (queuedSosStatus) {
-                                "SENDING" -> "📡 SENDING SOS"
-                                "SENT" -> "📡 SOS SENT"
-                                else -> "📡 SOS QUEUED"
-                            },
-                            fontSize = 18.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = when (queuedSosStatus) {
-                                "SENT" -> MaterialTheme.colorScheme.onPrimaryContainer
-                                else -> MaterialTheme.colorScheme.onErrorContainer
-                            }
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = when (queuedSosStatus) {
-                                "SENDING" -> "Sending SOS to emergency contact..."
-                                "SENT" -> "SOS Sent / Delivery confirmed"
-                                else -> "SOS QUEUED — Waiting for connectivity\nEmergency info saved securely on device."
-                            },
-                            fontSize = 14.sp,
-                            color = when (queuedSosStatus) {
-                                "SENT" -> MaterialTheme.colorScheme.onPrimaryContainer
-                                else -> MaterialTheme.colorScheme.onErrorContainer
-                            }
-                        )
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Button(
-                                onClick = {
-                                    showQueuedSosDialog = true
-                                },
-                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Text("View Details")
-                            }
-                            if (queuedSosStatus != "SENT" && isNetworkAvailable(context)) {
-                                Button(
-                                    onClick = {
-                                        queuedSosStatus = "SENDING"
-                                        prefs.edit().putString("queued_sos_status", "SENDING").apply()
-
-                                        val desc = prefs.getString("queued_voice", voiceText) ?: voiceText
-                                        val cls = prefs.getString("queued_classification", classifyEmergency(desc)) ?: classifyEmergency(desc)
-                                        val loc = prefs.getString("queued_location", currentLocation) ?: currentLocation
-                                        val phone = prefs.getString("queued_contact_phone", savedContactPhone) ?: savedContactPhone
-                                        val name = prefs.getString("queued_contact_name", savedContactName) ?: savedContactName
-
-                                        val messageText = "🚨 GOLDENMINUTE EMERGENCY ALERT\n\n" +
-                                                "Description: $desc\n" +
-                                                "Classification: $cls\n" +
-                                                "Location: $loc\n" +
-                                                "Contact: $name ($phone)"
-
-                                        val intent = Intent(Intent.ACTION_SENDTO).apply {
-                                            data = Uri.parse("smsto:$phone")
-                                            putExtra("sms_body", messageText)
-                                        }
-                                        try {
-                                            context.startActivity(intent)
-                                            queuedSosStatus = "SENT"
-                                            prefs.edit().putString("queued_sos_status", "SENT").apply()
-                                        } catch (e: ActivityNotFoundException) {
-                                            queuedSosStatus = "QUEUED"
-                                            prefs.edit().putString("queued_sos_status", "QUEUED").apply()
-                                        }
-                                    },
-                                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text("Send Now")
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 6.dp),
-                shape = RoundedCornerShape(16.dp)
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp)
-                ) {
-                    Text(
-                        text = "📡 Offline SOS",
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Spacer(modifier = Modifier.height(5.dp))
-                    Text(
-                        text = "Send an emergency alert when offline via Bluetooth relay.",
-                        fontSize = 14.sp
-                    )
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Button(
-                        onClick = {
-                            locationPermissionLauncher.launch(
-                                arrayOf(
-                                    Manifest.permission.ACCESS_FINE_LOCATION,
-                                    Manifest.permission.ACCESS_COARSE_LOCATION
-                                )
-                            )
-                            updateCurrentLocation(context) { loc ->
-                                currentLocation = loc
-                            }
-
-                            if (isNetworkAvailable(context)) {
-                                if (savedContactPhone.isBlank()) {
-                                    showNoContactAlert = true
-                                } else {
-                                    sosActivated = true
-                                    showIncidentReport = true
-
-                                    val description = if (voiceText.isBlank()) "No voice description provided" else voiceText
-                                    val classification = classifyEmergency(voiceText.ifEmpty { "General Emergency" })
-                                    val locToSend = if (currentLocation.isBlank()) "Location unavailable" else currentLocation
-
-                                    val messageText = "🚨 GOLDENMINUTE EMERGENCY ALERT\n\n" +
-                                            "Description: $description\n" +
-                                            "Classification: $classification\n" +
-                                            "Location: $locToSend\n" +
-                                            "Contact: $savedContactName ($savedContactPhone)"
-
-                                    val intent = Intent(Intent.ACTION_SENDTO).apply {
-                                        data = Uri.parse("smsto:$savedContactPhone")
-                                        putExtra("sms_body", messageText)
-                                    }
-                                    try {
-                                        context.startActivity(intent)
-                                    } catch (e: ActivityNotFoundException) {
-                                        val fallbackIntent = Intent(Intent.ACTION_SEND).apply {
-                                            type = "text/plain"
-                                            putExtra(Intent.EXTRA_TEXT, messageText)
-                                        }
-                                        try {
-                                            context.startActivity(fallbackIntent)
-                                        } catch (ex: Exception) {}
-                                    }
-                                }
-                            } else {
-                                val timestamp = System.currentTimeMillis().toString()
-                                val description = if (voiceText.isBlank()) "No voice description provided" else voiceText
-                                val classification = classifyEmergency(voiceText.ifEmpty { "General Emergency" })
-                                val locToSave = if (currentLocation.isBlank()) "Location unavailable" else currentLocation
-
-                                prefs.edit()
-                                    .putString("queued_sos_status", "QUEUED")
-                                    .putString("queued_timestamp", timestamp)
-                                    .putString("queued_voice", description)
-                                    .putString("queued_classification", classification)
-                                    .putString("queued_location", locToSave)
-                                    .putString("queued_contact_name", savedContactName)
-                                    .putString("queued_contact_phone", savedContactPhone)
-                                    .apply()
-
-                                queuedSosStatus = "QUEUED"
-
-                                val adapter = BluetoothAdapter.getDefaultAdapter()
-                                if (adapter == null) {
-                                    relayErrorMessage = "Bluetooth unavailable. Unable to find an offline relay."
-                                    bluetoothRelayState = "ERROR"
-                                    showBluetoothRelayDialog = true
-                                } else if (!adapter.isEnabled) {
-                                    relayErrorMessage = "Bluetooth is disabled. Please turn on Bluetooth."
-                                    bluetoothRelayState = "ERROR"
-                                    showBluetoothRelayDialog = true
-                                } else {
-                                    bluetoothRelayState = "SEARCHING"
-                                    relayErrorMessage = ""
-                                    showBluetoothRelayDialog = true
-
-                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                                        bluetoothPermissionLauncher.launch(
-                                            arrayOf(
-                                                Manifest.permission.BLUETOOTH_CONNECT,
-                                                Manifest.permission.BLUETOOTH_SCAN
-                                            )
-                                        )
-                                    } else {
-                                        checkAndStartBluetoothRelay(context) { state, msg, devices ->
-                                            bluetoothRelayState = state
-                                            relayErrorMessage = msg
-                                            foundRelayDevices = devices
-                                        }
-                                    }
-                                }
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("🔵 Scan Nearby Phones")
-                    }
-                }
-            }
-
-            EmergencyCard(
-                title = if (relayModeActive) "🔵 GoldenMinute Relay Mode (ACTIVE)" else "🔵 GoldenMinute Relay Mode",
-                description = if (relayModeActive) "Listening for incoming offline SOS relays..." else "Toggle to act as an offline SOS relay receiver.",
-                onClick = {
-                    val adapter = BluetoothAdapter.getDefaultAdapter()
-                    if (adapter == null) {
-                        relayErrorMessage = "Bluetooth unavailable. Unable to find an offline relay."
-                        bluetoothRelayState = "ERROR"
-                        showBluetoothRelayDialog = true
-                    } else if (!adapter.isEnabled) {
-                        relayErrorMessage = "Bluetooth is disabled. Please turn on Bluetooth."
-                        bluetoothRelayState = "ERROR"
-                        showBluetoothRelayDialog = true
-                    } else {
-                        relayModeActive = !relayModeActive
-                        if (relayModeActive) {
-                            val discoverableIntent = Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE).apply {
-                                putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 300)
-                            }
-                            try {
-                                context.startActivity(discoverableIntent)
-                            } catch (e: Exception) {}
-                        }
-                    }
-                }
-            )
-        }
-
-        if (showSetContactDialog) {
-        AlertDialog(
-            onDismissRequest = {
-                showSetContactDialog = false
-            },
-            title = {
-                Text("📞 Set Emergency Contact")
-            },
-            text = {
-                Column {
-                    Text("Enter your emergency contact details below.")
-                    Spacer(modifier = Modifier.height(12.dp))
-                    OutlinedTextField(
-                        value = contactNameInput,
-                        onValueChange = { contactNameInput = it },
-                        label = { Text("Contact Name") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    OutlinedTextField(
-                        value = contactPhoneInput,
-                        onValueChange = {
-                            contactPhoneInput = it
-                            if (it.isNotBlank()) contactError = null
-                        },
-                        label = { Text("Phone Number *") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    if (contactError != null) {
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = contactError!!,
-                            color = MaterialTheme.colorScheme.error,
-                            fontSize = 12.sp
-                        )
-                    }
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        if (contactPhoneInput.isBlank()) {
-                            contactError = "Phone number cannot be empty"
-                        } else {
-                            savedContactName = contactNameInput.trim()
-                            savedContactPhone = contactPhoneInput.trim()
-                            prefs.edit()
-                                .putString("contact_name", savedContactName)
-                                .putString("contact_phone", savedContactPhone)
-                                .apply()
-                            showSetContactDialog = false
-                        }
-                    }
-                ) {
-                    Text("Save")
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = {
-                        showSetContactDialog = false
-                    }
-                ) {
-                    Text("Cancel")
-                }
-            }
-        )
-    }
-    if (sosActivated) {
-        AlertDialog(
-            onDismissRequest = {
-                sosActivated = false
-            },
-            title = {
-                Text("🚨 SOS Activated — Emergency Action")
-            },
-            text = {
-                Column {
-                    Text("Choose an emergency action below:")
-                    if (!isNetworkAvailable(context)) {
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text(
-                            "⚠️ Note: Device is offline or in Airplane Mode. A cellular emergency call to 112 may still be possible depending on network availability.",
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.error
-                        )
-                    }
-                    Spacer(modifier = Modifier.height(16.dp))
-                    Button(
-                        onClick = {
-                            val intent = Intent(Intent.ACTION_DIAL).apply {
-                                data = Uri.parse("tel:112")
-                            }
-                            try {
-                                context.startActivity(intent)
-                            } catch (e: Exception) {}
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("Call Emergency Services — 112")
-                    }
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Button(
-                        onClick = {
-                            if (savedContactPhone.isBlank()) {
-                                sosActivated = false
-                                showNoContactAlert = true
-                            } else {
-                                val intent = Intent(Intent.ACTION_DIAL).apply {
-                                    data = Uri.parse("tel:$savedContactPhone")
-                                }
-                                try {
-                                    context.startActivity(intent)
-                                } catch (e: Exception) {}
-                            }
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("Call Emergency Contact")
-                    }
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Button(
-                        onClick = {
-                            sosActivated = false
-                            showOfflineSos = true
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("Continue Offline SOS")
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        sosActivated = false
-                    }
-                ) {
-                    Text("Dismiss")
-                }
-            }
-        )
-    }
-    if (showOfflineSos) {
-        AlertDialog(
-            onDismissRequest = {
-                showOfflineSos = false
-            },
-            title = {
-                Text(if (isNetworkAvailable(context)) "📡 Offline SOS" else "📡 OFFLINE SOS")
-            },
-            text = {
-                if (isNetworkAvailable(context)) {
-                    Text(
-                        "✓ Emergency mode activated\n\n" +
-                                "📍 Location:\n$currentLocation\n\n" +
-                                "📞 Contact:\n$emergencyContactDisplay\n\n" +
-                                "✓ Network available\n\n" +
-                                "🚨 SOS is ready for online handover."
-                    )
-                } else {
-                    Text(
-                        "No internet connection.\n\n" +
-                                "SOS stored locally.\n\n" +
-                                "📍 Location:\n$currentLocation\n\n" +
-                                "📞 Contact:\n$emergencyContactDisplay"
-                    )
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        updateCurrentLocation(context) { loc ->
-                            currentLocation = loc
-                        }
-
-                        if (savedContactPhone.isBlank()) {
-                            showOfflineSos = false
-                            showNoContactAlert = true
-                        } else {
-                            if (isNetworkAvailable(context)) {
-                                showOfflineSos = false
-                                sosActivated = true
-                                showIncidentReport = true
-
-                                val description = if (voiceText.isBlank()) "No voice description provided" else voiceText
-                                val classification = classifyEmergency(voiceText.ifEmpty { "General Emergency" })
-                                val messageText = "🚨 GOLDENMINUTE EMERGENCY ALERT\n\n" +
-                                        "Description: $description\n" +
-                                        "Classification: $classification\n" +
-                                        "Location: $currentLocation\n" +
-                                        "Contact: $savedContactName ($savedContactPhone)"
-
-                                val intent = Intent(Intent.ACTION_SENDTO).apply {
-                                    data = Uri.parse("smsto:$savedContactPhone")
-                                    putExtra("sms_body", messageText)
-                                }
-                                try {
-                                    context.startActivity(intent)
-                                } catch (e: ActivityNotFoundException) {
-                                    val fallbackIntent = Intent(Intent.ACTION_SEND).apply {
-                                        type = "text/plain"
-                                        putExtra(Intent.EXTRA_TEXT, messageText)
-                                    }
-                                    try {
-                                        context.startActivity(fallbackIntent)
-                                    } catch (ex: Exception) {
-                                        // ignore fallback failure
-                                    }
-                                }
-                            } else {
-                                val timestamp = System.currentTimeMillis().toString()
-                                val description = if (voiceText.isBlank()) "No voice description provided" else voiceText
-                                val classification = classifyEmergency(voiceText.ifEmpty { "General Emergency" })
-                                val locToSave = if (currentLocation.isBlank()) "Location unavailable" else currentLocation
-
-                                prefs.edit()
-                                    .putString("queued_sos_status", "QUEUED")
-                                    .putString("queued_timestamp", timestamp)
-                                    .putString("queued_voice", description)
-                                    .putString("queued_classification", classification)
-                                    .putString("queued_location", locToSave)
-                                    .putString("queued_contact_name", savedContactName)
-                                    .putString("queued_contact_phone", savedContactPhone)
-                                    .apply()
-
-                                queuedSosStatus = "QUEUED"
-                                showOfflineSos = false
-
-                                checkAndStartBluetoothRelay(context) { state, msg, devices ->
-                                    bluetoothRelayState = state
-                                    relayErrorMessage = msg
-                                    foundRelayDevices = devices
-                                    showBluetoothRelayDialog = true
-                                }
-                            }
-                        }
-                    }
-                ) {
-                    Text(if (isNetworkAvailable(context)) "🚨 Send SOS" else "🔵 Find Nearby Relay")
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = {
-                        showOfflineSos = false
-                        if (!isNetworkAvailable(context)) {
-                            val timestamp = System.currentTimeMillis().toString()
-                            val description = if (voiceText.isBlank()) "No voice description provided" else voiceText
-                            val classification = classifyEmergency(voiceText.ifEmpty { "General Emergency" })
-                            val locToSave = if (currentLocation.isBlank()) "Location unavailable" else currentLocation
-
-                            prefs.edit()
-                                .putString("queued_sos_status", "QUEUED")
-                                .putString("queued_timestamp", timestamp)
-                                .putString("queued_voice", description)
-                                .putString("queued_classification", classification)
-                                .putString("queued_location", locToSave)
-                                .putString("queued_contact_name", savedContactName)
-                                .putString("queued_contact_phone", savedContactPhone)
-                                .apply()
-
-                            queuedSosStatus = "QUEUED"
-                        }
-                    }
-                ) {
-                    Text("Close")
-                }
-            }
-        )
-    }
-    if (showNoContactAlert) {
-        AlertDialog(
-            onDismissRequest = {
-                showNoContactAlert = false
-            },
-            title = {
-                Text("⚠️ No Emergency Contact")
-            },
-            text = {
-                Text("Please set an emergency contact before sending an SOS message.")
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showNoContactAlert = false
-                        contactNameInput = savedContactName
-                        contactPhoneInput = savedContactPhone
-                        contactError = null
-                        showSetContactDialog = true
-                    }
-                ) {
-                    Text("Set Contact Now")
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = {
-                        showNoContactAlert = false
-                    }
-                ) {
-                    Text("Cancel")
-                }
-            }
-        )
-    }
-    if (showQueuedSosDialog) {
-        AlertDialog(
-            onDismissRequest = {
-                showQueuedSosDialog = false
-            },
-            title = {
-                Text("📡 SOS QUEUED")
-            },
-            text = {
-                Text(
-                    "No network connection is available.\n\n" +
-                            "Your emergency information has been saved securely on this device.\n\n" +
-                            "It will be ready for handover when connectivity is restored."
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showQueuedSosDialog = false
-                    }
-                ) {
-                    Text("OK")
-                }
-            }
-        )
-    }
-    if (showIncidentReport) {
-        AlertDialog(
-            onDismissRequest = {
-                showIncidentReport = false
-            },
-            title = {
-                Text("📝 Incident Report")
-            },
-            text = {
-                Text(
-                    "🚨 Emergency detected\n\n" +
-                            "🎙 Voice input:\n$voiceText\n\n" +
-                            "📍 Location:\n$currentLocation\n\n" +
-                            "📞 Contact:\n$emergencyContactDisplay\n\n" +
-                            "📡 SOS status: Activated"
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showIncidentReport = false
-                    }
-                ) {
-                    Text("Close")
-                }
-            }
-        )
-    }
-
-    if (showBluetoothRelayDialog) {
-        AlertDialog(
-            onDismissRequest = {
-                showBluetoothRelayDialog = false
-            },
-            title = {
-                Text("Nearby Bluetooth Devices")
-            },
-            text = {
-                Column {
-                    when (bluetoothRelayState) {
-                        "SEARCHING" -> {
-                            Column {
-                                Text("Searching for nearby devices...", fontWeight = FontWeight.Bold)
-                                Spacer(modifier = Modifier.height(8.dp))
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    CircularProgressIndicator(modifier = Modifier.size(24.dp))
-                                    Spacer(modifier = Modifier.width(12.dp))
-                                    Text("Scanning for discoverable Bluetooth devices...")
-                                }
-                            }
-                        }
-                        "FOUND" -> {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(max = 350.dp)
-                                    .verticalScroll(rememberScrollState())
-                            ) {
-                                Text("🔵 Nearby Devices\n", fontWeight = FontWeight.Bold)
-                                Text("Select a nearby relay device to transfer SOS:")
-                                Spacer(modifier = Modifier.height(8.dp))
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.padding(vertical = 4.dp)
-                                ) {
-                                    Checkbox(
-                                        checked = showAllBluetoothDevices,
-                                        onCheckedChange = { showAllBluetoothDevices = it }
-                                    )
-                                    Text("Show all discovered devices (audio/computers)", fontSize = 12.sp)
-                                }
-                                Spacer(modifier = Modifier.height(4.dp))
-                                Text(
-                                    "Note: Some phones do not reveal their names until pairing or connection.",
-                                    fontSize = 11.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Spacer(modifier = Modifier.height(8.dp))
-
-                                val filteredDevices = foundRelayDevices.filter { device ->
-                                    if (showAllBluetoothDevices) true
-                                    else {
-                                        val major = device.bluetoothClass?.majorDeviceClass
-                                        major != BluetoothClass.Device.Major.AUDIO_VIDEO && major != BluetoothClass.Device.Major.COMPUTER
-                                    }
-                                }
-
-                                if (filteredDevices.isEmpty()) {
-                                    Text("No nearby Bluetooth devices found yet. Make sure Phone B has GoldenMinute Relay Mode enabled and is discoverable.")
-                                } else {
-                                    for (device in filteredDevices) {
-                                        @SuppressLint("MissingPermission")
-                                        val formattedName = getFormattedDeviceName(device)
-                                        Button(
-                                            onClick = {
-                                                bluetoothRelayState = "TRANSFERRING"
-                                                val description = if (voiceText.isBlank()) "No voice description provided" else voiceText
-                                                val classification = classifyEmergency(voiceText.ifEmpty { "General Emergency" })
-                                                val locToSave = if (currentLocation.isBlank()) "Location unavailable" else currentLocation
-                                                val timestamp = System.currentTimeMillis().toString()
-
-                                                val payload = "TIMESTAMP:$timestamp\n" +
-                                                              "VOICE:$description\n" +
-                                                              "CLASSIFICATION:$classification\n" +
-                                                              "LOCATION:$locToSave\n" +
-                                                              "CONTACT_NAME:$savedContactName\n" +
-                                                              "CONTACT_PHONE:$savedContactPhone\n" +
-                                                              "STATUS:READY"
-
-                                                transferSosViaBluetooth(
-                                                    device = device,
-                                                    payload = payload,
-                                                    onSuccess = {
-                                                        bluetoothRelayState = "SUCCESS"
-                                                    },
-                                                    onError = { err ->
-                                                        bluetoothRelayState = "ERROR"
-                                                        relayErrorMessage = err
-                                                    }
-                                                )
-                                            },
-                                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
-                                        ) {
-                                            Text("📱 $formattedName")
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        "TRANSFERRING" -> {
-                            Column {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    CircularProgressIndicator(modifier = Modifier.size(24.dp))
-                                    Spacer(modifier = Modifier.width(12.dp))
-                                    Text("Connecting and sending SOS...")
-                                }
-                                Spacer(modifier = Modifier.height(8.dp))
-                                Text("Connecting via RFCOMM and transmitting SOS payload...", fontSize = 12.sp)
-                            }
-                        }
-                        "SUCCESS" -> {
-                            Text("✅ SOS delivered", fontWeight = FontWeight.Bold)
-                        }
-                        "ERROR" -> {
-                            Text("❌ Failed: $relayErrorMessage", color = MaterialTheme.colorScheme.error)
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Text("SOS is safely stored in local Offline SOS Queue.")
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                if (bluetoothRelayState == "SUCCESS" || bluetoothRelayState == "ERROR") {
-                    Button(
-                        onClick = {
-                            showBluetoothRelayDialog = false
-                            if (bluetoothRelayState == "ERROR") {
-                                val timestamp = System.currentTimeMillis().toString()
-                                val description = if (voiceText.isBlank()) "No voice description provided" else voiceText
-                                val classification = classifyEmergency(voiceText.ifEmpty { "General Emergency" })
-                                val locToSave = if (currentLocation.isBlank()) "Location unavailable" else currentLocation
-
-                                prefs.edit()
-                                    .putString("queued_sos_status", "QUEUED")
-                                    .putString("queued_timestamp", timestamp)
-                                    .putString("queued_voice", description)
-                                    .putString("queued_classification", classification)
-                                    .putString("queued_location", locToSave)
-                                    .putString("queued_contact_name", savedContactName)
-                                    .putString("queued_contact_phone", savedContactPhone)
-                                    .apply()
-
-                                queuedSosStatus = "QUEUED"
-                                showQueuedSosDialog = true
-                            }
-                        }
-                    ) {
-                        Text("OK")
-                    }
-                } else if (bluetoothRelayState == "SEARCHING" || bluetoothRelayState == "FOUND") {
-                    Button(
-                        onClick = {
-                            showBluetoothRelayDialog = false
-                            val timestamp = System.currentTimeMillis().toString()
-                            val description = if (voiceText.isBlank()) "No voice description provided" else voiceText
-                            val classification = classifyEmergency(voiceText.ifEmpty { "General Emergency" })
-                            val locToSave = if (currentLocation.isBlank()) "Location unavailable" else currentLocation
-
-                            prefs.edit()
-                                .putString("queued_sos_status", "QUEUED")
-                                .putString("queued_timestamp", timestamp)
-                                .putString("queued_voice", description)
-                                .putString("queued_classification", classification)
-                                .putString("queued_location", locToSave)
-                                .putString("queued_contact_name", savedContactName)
-                                .putString("queued_contact_phone", savedContactPhone)
-                                .apply()
-
-                            queuedSosStatus = "QUEUED"
-                            showQueuedSosDialog = true
-                        }
-                    ) {
-                        Text("Save to SOS Queue")
-                    }
-                }
-            },
-            dismissButton = {
-                if (bluetoothRelayState == "SEARCHING" || bluetoothRelayState == "FOUND") {
-                    TextButton(
-                        onClick = {
-                            showBluetoothRelayDialog = false
-                        }
-                    ) {
-                        Text("Cancel")
-                    }
-                }
-            }
-        )
-    }
-
-    if (showOfflineSosReceived) {
-        val cls = receivedSosData["CLASSIFICATION"] ?: prefs.getString("received_sos_classification", "Emergency") ?: "Emergency"
-        val voice = receivedSosData["VOICE"] ?: prefs.getString("received_sos_voice", "N/A") ?: "N/A"
-        val loc = receivedSosData["LOCATION"] ?: prefs.getString("received_sos_location", "N/A") ?: "N/A"
-        val time = receivedSosData["TIMESTAMP"] ?: prefs.getString("received_sos_timestamp", "N/A") ?: "N/A"
-        val contactName = receivedSosData["CONTACT_NAME"] ?: prefs.getString("received_sos_name", "") ?: ""
-        val contactPhone = receivedSosData["CONTACT_PHONE"] ?: prefs.getString("received_sos_phone", "") ?: ""
-
-        var smsErrorMessage by remember { mutableStateOf<String?>(null) }
-
-        AlertDialog(
-            onDismissRequest = {
-                showOfflineSosReceived = false
-            },
-            title = {
-                Text("🚨 OFFLINE SOS RECEIVED")
-            },
-            text = {
-                Column {
-                    Text("Emergency:\n$cls\n", fontWeight = FontWeight.Bold)
-                    Text("Description:\n$voice\n")
-                    Text("Location:\n$loc\n")
-                    Text("Time:\n$time\n")
-                    Text("Contact:\n$contactName ($contactPhone)")
-                    if (smsErrorMessage != null) {
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text(smsErrorMessage!!, color = MaterialTheme.colorScheme.error)
-                    }
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        if (contactPhone.isBlank()) {
-                            smsErrorMessage = "📡 Relay received, but contact phone is missing."
-                        } else {
-                            val messageText = "🚨 GOLDENMINUTE EMERGENCY ALERT (RELAYED)\n\n" +
-                                    "Description: $voice\n" +
-                                    "Classification: $cls\n" +
-                                    "Location: $loc\n" +
-                                    "Contact: $contactName ($contactPhone)"
-
-                            val intent = Intent(Intent.ACTION_SENDTO).apply {
-                                data = Uri.parse("smsto:$contactPhone")
-                                putExtra("sms_body", messageText)
-                            }
-                            try {
-                                context.startActivity(intent)
-                                showOfflineSosReceived = false
-                            } catch (e: ActivityNotFoundException) {
-                                smsErrorMessage = "📡 Relay received, but cellular service is unavailable."
-                            } catch (e: Exception) {
-                                smsErrorMessage = "📡 Relay received, but cellular service is unavailable."
-                            }
-                        }
-                    }
-                ) {
-                    Text("📱 SEND SOS")
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = {
-                        showOfflineSosReceived = false
-                    }
-                ) {
-                    Text("Dismiss")
-                }
-            }
-        )
-    }
-}
-
-fun classifyEmergency(text: String): String {
-    val input = text.lowercase()
-
-    return when {
-        input.contains("fire") ||
-                input.contains("smoke") ||
-                input.contains("burning") ->
-            "🔥 FIRE EMERGENCY"
-
-        input.contains("chest pain") ||
-                input.contains("heart") ||
-                input.contains("breathing") ||
-                input.contains("can't breathe") ||
-                input.contains("unconscious") ||
-                input.contains("fainted") ->
-            "🏥 MEDICAL EMERGENCY"
-
-        input.contains("accident") ||
-                input.contains("car crash") ||
-                input.contains("crash") ||
-                input.contains("collision") ->
-            "🚗 ACCIDENT / RESCUE"
-
-        input.contains("bleeding") ||
-                input.contains("injured") ||
-                input.contains("injury") ||
-                input.contains("fell") ||
-                input.contains("hurt") ->
-            "🚑 INJURY"
-
-        else ->
-            "⚠️ GENERAL EMERGENCY"
-    }
-}
-
-@Composable
-fun EmergencyCard(
-    title: String,
-    description: String,
-    onClick: () -> Unit = {}
-) {
-    Card(
-        onClick = onClick,
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 6.dp),
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceVariant
-        ),
-        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
-    ) {
-        Column(
-            modifier = Modifier.padding(18.dp)
-        ) {
-            Text(
-                text = title,
-                fontSize = 17.sp,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onSurface
-            )
-
-            Spacer(modifier = Modifier.height(6.dp))
-
-            Text(
-                text = description,
-                fontSize = 14.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-    }
-}
-
-@SuppressLint("MissingPermission")
-fun updateCurrentLocation(context: Context, onLocationUpdated: (String) -> Unit) {
-    val locationManager = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
-
-    val hasFine = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
-    val hasCoarse = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
-
-    if (!hasFine && !hasCoarse) {
-        onLocationUpdated("Location permission denied")
-        return
-    }
-
-    val gpsEnabled = try { locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER) } catch (e: Exception) { false }
-    val netEnabled = try { locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER) } catch (e: Exception) { false }
-
-    if (!gpsEnabled && !netEnabled) {
-        onLocationUpdated("Location unavailable — please enable Location services.")
-        return
-    }
-
-    var bestLocation: Location? = null
-    try {
-        val providers = locationManager.getProviders(true)
-        for (provider in providers) {
-            val loc = locationManager.getLastKnownLocation(provider)
-            if (loc != null) {
-                if (bestLocation == null || loc.time > bestLocation.time) {
-                    bestLocation = loc
-                }
-            }
-        }
-    } catch (e: Exception) {
-        // ignore
-    }
-
-    if (bestLocation != null) {
-        val lat = bestLocation.latitude
-        val lon = bestLocation.longitude
-        val formatted = "Lat: %.4f, Lon: %.4f\nMaps: https://maps.google.com/?q=$lat,$lon".format(lat, lon)
-        onLocationUpdated(formatted)
-    } else {
-        onLocationUpdated("Location unavailable — waiting for GPS fix.")
-    }
-}
-
-fun isNetworkAvailable(context: Context): Boolean {
-    val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-    val network = cm.activeNetwork ?: return false
-    val caps = cm.getNetworkCapabilities(network) ?: return false
-    return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-}
-
-val GOLDENMINUTE_UUID: UUID = UUID.fromString("d06198f0-b852-4a0b-9366-9304c4dbb258")
-
-fun parseSosPayload(payload: String): Map<String, String> {
-    val map = mutableMapOf<String, String>()
-    val lines = payload.split("\n")
-    for (line in lines) {
-        val parts = line.split(":", limit = 2)
-        if (parts.size == 2) {
-            map[parts[0].trim()] = parts[1].trim()
-        }
-    }
-    return map
-}
-
-@SuppressLint("MissingPermission")
-fun startBluetoothDiscovery(context: Context, onDeviceFound: (BluetoothDevice) -> Unit, onDiscoveryFinished: () -> Unit) {
-    val adapter = BluetoothAdapter.getDefaultAdapter()
-    if (adapter == null || !adapter.isEnabled) return
-
-    if (adapter.isDiscovering) {
-        adapter.cancelDiscovery()
-    }
-    adapter.startDiscovery()
-
-    val receiver = object : BroadcastReceiver() {
-        override fun onReceive(c: Context?, intent: Intent?) {
-            when (intent?.action) {
-                BluetoothDevice.ACTION_FOUND -> {
-                    val device = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
-                    }
-                    if (device != null) {
-                        onDeviceFound(device)
-                    }
-                }
-                BluetoothAdapter.ACTION_DISCOVERY_FINISHED -> {
-                    onDiscoveryFinished()
-                    try {
-                        context.unregisterReceiver(this)
-                    } catch (e: Exception) {}
+    // Automatically request a connection to discovered participating peers during a normal SOS.
+    // Both devices still have to verify the matching code; never silently accept strangers.
+    LaunchedEffect(active?.id,mesh.discovered.keys.toSet(),mesh.running,foreground) {
+        if(active?.fresh()==true && !silentIncident && mesh.running && foreground) {
+            for(id in mesh.discovered.keys.toList()) {
+                if(id !in autoRequestedPeers && id !in mesh.connected && id !in mesh.pending) {
+                    autoRequestedPeers=autoRequestedPeers+id
+                    mesh.connect(id)
                 }
             }
         }
     }
-    val filter = IntentFilter().apply {
-        addAction(BluetoothDevice.ACTION_FOUND)
-        addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED)
-    }
-    context.registerReceiver(receiver, filter)
-}
-
-@SuppressLint("MissingPermission")
-fun checkAndStartBluetoothRelay(context: Context, onStateReady: (String, String, List<BluetoothDevice>) -> Unit) {
-    val adapter = BluetoothAdapter.getDefaultAdapter()
-    if (adapter == null) {
-        onStateReady("ERROR", "Bluetooth unavailable. Unable to find an offline relay.", emptyList())
-        return
-    }
-    if (!adapter.isEnabled) {
-        onStateReady("ERROR", "Bluetooth is disabled. Please turn on Bluetooth.", emptyList())
-        return
-    }
-
-    onStateReady("SEARCHING", "", emptyList())
-
-    val devicesList = mutableSetOf<BluetoothDevice>()
-    adapter.bondedDevices?.forEach { device ->
-        val majorClass = device.bluetoothClass?.majorDeviceClass
-        if (majorClass != BluetoothClass.Device.Major.AUDIO_VIDEO) {
-            devicesList.add(device)
+    // Submit one SOS to each newly connected set of mutually verified peers, with or without internet.
+    LaunchedEffect(active?.id,mesh.connected.toSet(),mesh.running) {
+        val i=active
+        if(i!=null && !silentIncident && i.fresh() && mesh.running && mesh.connected.any { it !in peerRecipients }) {
+            mesh.send(i); peerRecipients=peerRecipients+mesh.connected
         }
     }
-    onStateReady("FOUND", "", devicesList.toList())
-
-    startBluetoothDiscovery(
-        context = context,
-        onDeviceFound = { device ->
-            val majorClass = device.bluetoothClass?.majorDeviceClass
-            if (majorClass != BluetoothClass.Device.Major.AUDIO_VIDEO) {
-                devicesList.add(device)
-                onStateReady("FOUND", "", devicesList.toList())
-            }
-        },
-        onDiscoveryFinished = {
-            onStateReady("FOUND", "", devicesList.toList())
+    LaunchedEffect(active?.id) {
+        if(active!=null) { delay(30 * 60 * 1000L); mesh.stop(); stopSignals() }
+    }
+    // One fresh-fix follow-up if the initial SMS had no recent GPS fix; never delay the first alert for GPS.
+    LaunchedEffect(active?.id,location) {
+        val i=active
+        if(i!=null && !i.demo && !locationFollowup && freshFix(location) && i.fresh()) {
+            locationFollowup=true
+            val fix=location
+            if(fix!=null) sms.send(incidentContacts,String.format(Locale.US,"GoldenMinute GPS update %s: https://maps.google.com/?q=%.5f,%.5f. Accuracy: %s.",i.id.take(8),fix.latitude,fix.longitude,if(fix.hasAccuracy()) "${fix.accuracy.toInt()}m" else "unknown"),kind="Location update")
         }
+    }
+    val currentIncoming=mesh.incoming.firstOrNull()
+    LaunchedEffect(currentIncoming?.id) { if(!silentIncident) currentIncoming?.let { speech.speak(if(it.demo) "Training SOS received." else "A nearby GoldenMinute user requests help. Check the screen and contact emergency services if safe.") } }
+    val steps=listOf(
+        "Please help. If safe, approach the injured adult. Call one one two and follow the dispatcher. Tap their shoulder and ask if they can hear you. Check for normal breathing for no more than ten seconds.",
+        "If the adult responds or is breathing normally, do not start CPR. Call emergency services. Avoid unnecessary movement after a possible spinal injury. Monitor breathing and follow the dispatcher.",
+        "Call one one two and get an AED if available. If the adult is unresponsive and not breathing normally or only gasping, start chest compressions. Push in the center of the chest, about five to six centimeters deep, at one hundred to one hundred twenty per minute. Allow full recoil. If trained, give thirty compressions and two breaths; otherwise continue hands-only CPR. Follow the AED and dispatcher instructions until help takes over or normal breathing returns."
     )
-}
-
-@SuppressLint("MissingPermission")
-fun transferSosViaBluetooth(device: BluetoothDevice, payload: String, onSuccess: () -> Unit, onError: (String) -> Unit) {
-    thread(start = true) {
-        try {
-            val adapter = BluetoothAdapter.getDefaultAdapter()
-            if (adapter != null && adapter.isDiscovering) {
-                adapter.cancelDiscovery()
+    LaunchedEffect(page,aidStep,speech.ready,foreground,active?.id) { if(page=="First Aid" && foreground && speech.ready && !silentIncident) speech.speak((if(demo || active?.demo==true) "Training guidance. " else "")+steps[aidStep]) }
+    LaunchedEffect(active?.id,aidStep,foreground,page,signals) { if(active!=null && !silentIncident && aidStep==0 && foreground && page=="First Aid" && signals) { while(true) { delay(30_000); if(!speech.speaking) speech.speak(if(active?.demo==true) "Training only. Please check the injured adult and read the screen." else "Help. A person may need medical assistance. Please check the screen and call one one two.") } } }
+    Scaffold(containerColor=Navy, topBar={TopAppBar(title={Column{Text("GoldenMinute",fontSize=24.sp,fontWeight=FontWeight.Bold);Text("EVERY SECOND MATTERS",color=Teal,fontSize=11.sp,letterSpacing=1.sp)}},colors=TopAppBarDefaults.topAppBarColors(containerColor=Navy))},bottomBar={NavigationBar(containerColor=Slate){listOf("Home","Rescue","First Aid","Setup").forEach { name -> NavigationBarItem(selected=page==name,onClick={speech.stop();page=name},icon={Text(when(name){"Home"->"⌂";"Rescue"->"◎";"First Aid"->"+";else->"⚙"},fontSize=23.sp)},label={Text(name,fontSize=11.sp)},colors=NavigationBarItemDefaults.colors(selectedIconColor=Teal,selectedTextColor=Teal,indicatorColor=Green)) }}}) { padding ->
+        Column(Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)) {
+            Text(if(demo) "TRAINING MODE — AUTO ALERTS SIMULATED" else "LIVE MODE • INDIA 112",color=if(demo)Teal else Red,fontSize=12.sp,fontWeight=FontWeight.Bold)
+            if(active!=null) Panel(Green) { Text(if(active!!.demo) "TEST SOS ACTIVE" else "SOS ACTIVE",fontWeight=FontWeight.Bold,color=Teal);Text("Latest SMS: ${sms.status}",fontSize=13.sp); sms.results.forEach { (number,result) -> Text("$number: $result",fontSize=12.sp) }; if(callStatus.isNotBlank()) Text(callStatus,fontSize=13.sp);Text("Light: ${if(light)"on" else "off or unavailable"} • Vibration: ${if(vibration)"on" else "off or unavailable"}",fontSize=12.sp);Text(if(active!!.id in mesh.acknowledged) "Nearby peer acknowledged receipt" else "No nearby receipt confirmed",fontSize=12.sp);Row { TextButton(onClick={stopSignals()}){Text("Stop signals")};TextButton(onClick={endIncident()}){Text("End incident")} } }
+            if(sms.pendingCount>0 || (active==null && sms.results.isNotEmpty() && page=="Home")) Panel(Green) {
+                Text("Emergency SMS outbox",fontWeight=FontWeight.Bold,color=Teal)
+                Text(sms.status,fontSize=13.sp)
+                sms.results.forEach { (recipient,result) -> Text("$recipient: $result",fontSize=12.sp) }
+                Text("Queued alerts retry when cellular SMS service becomes available (up to 24 hours). Ending the local SOS does not cancel waiting messages.",fontSize=12.sp,color=Muted)
+                if(sms.pendingCount>0) OutlinedButton(onClick={confirmCancelQueue=true}){Text("Cancel waiting SMS")}
             }
-            val socket = device.createRfcommSocketToServiceRecord(GOLDENMINUTE_UUID)
-            socket.connect()
-            val output = socket.outputStream
-            output.write(payload.toByteArray())
-            output.flush()
-
-            val input = socket.inputStream
-            val buffer = ByteArray(64)
-            val bytes = input.read(buffer)
-            if (bytes > 0) {
-                val response = String(buffer, 0, bytes).trim()
-                if (response.contains("ACK")) {
-                    socket.close()
-                    onSuccess()
-                } else {
-                    socket.close()
-                    onError("Device did not acknowledge SOS receipt")
+            when(page) {
+                "Home" -> {
+                    Panel { Column(Modifier.fillMaxWidth(),horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(8.dp)) {
+                        Text("Need emergency help?",fontSize=21.sp,fontWeight=FontWeight.Bold)
+                        Box(Modifier.size(196.dp),contentAlignment=Alignment.Center) { Canvas(Modifier.fillMaxSize()){drawCircle(Red.copy(alpha=.07f));drawCircle(Red.copy(alpha=.4f),radius=size.minDimension*.46f,style=Stroke(2.dp.toPx()))};Button(onClick={trigger("Manual SOS — I need urgent help", manual=true)},enabled=active==null && countdown<0,modifier=Modifier.size(158.dp),shape=CircleShape){Column(horizontalAlignment=Alignment.CenterHorizontally){Text("SOS",fontSize=39.sp,fontWeight=FontWeight.Bold);Text("3 SECOND ALERT",fontSize=10.sp)}} }
+                        Text("Alerts ${savedContacts.size} trusted contact(s) • opens 112 dialer",color=Muted,fontSize=12.sp)
+                        if(savedContacts.isEmpty()) TextButton(onClick={page="Setup"}) { Text("Add emergency contacts") }
+                    } }
+                    Button(onClick={open112()},modifier=Modifier.fillMaxWidth().heightIn(min=52.dp)){Text("Call 112 — open real emergency dialer",fontWeight=FontWeight.Bold)}
+                    OutlinedButton(onClick={trigger("Discreet SOS — I need urgent help",manual=true,silent=true)},enabled=active==null && countdown<0,modifier=Modifier.fillMaxWidth().heightIn(min=52.dp)){Text("Discreet SOS — contacts only")}
+                    Text("Discreet mode: no flashlight, sound, vibration or automatic dialer. SMS only.",color=Muted,fontSize=12.sp)
+                    Panel { Row(verticalAlignment=Alignment.CenterVertically){Column(Modifier.weight(1f)){Text("Accident & fall monitoring",fontWeight=FontWeight.Bold);Text("Experimental • app must remain visible",color=Muted,fontSize=12.sp)};Switch(checked=armed,onCheckedChange={on->if(on && !demo && (savedContacts.isEmpty()||!allowed(c,Manifest.permission.SEND_SMS))) {notice="Save a trusted contact and grant SMS permission in Setup first.";page="Setup"} else {armed=on;if(on && meshPermissionsGranted(c) && !mesh.running)mesh.start()}})};OutlinedButton(onClick={trigger("Simulated fall or accident",true)},modifier=Modifier.fillMaxWidth(),enabled=active==null){Text("Simulate accident — test only")} }
+                    Panel(Green) { Text("Nearby rescue",fontSize=20.sp,fontWeight=FontWeight.Bold,color=Teal);Text("${mesh.discovered.size} discovered • ${mesh.connected.size} verified connections",fontSize=13.sp);Text(mesh.status,fontSize=12.sp,color=Muted);Button(onClick={page="Rescue";startMesh()},modifier=Modifier.fillMaxWidth(),colors=ButtonDefaults.buttonColors(containerColor=Teal,contentColor=Navy)){Text("Find nearby responders")} }
+                    Panel { Text("Live location",fontSize=20.sp,fontWeight=FontWeight.Bold);val tick=clock;Text(locationStatus,fontSize=12.sp,color=Muted);Text(locationText(location),fontSize=13.sp);if(tick>=0L) Text("GPS estimates are not exact.",fontSize=11.sp,color=Muted);OutlinedButton(onClick={permissionLauncher.launch(allPermissions)}){Text("Grant permissions")} }
+                    OutlinedButton(onClick={aidStep=0;page="First Aid"},modifier=Modifier.fillMaxWidth()){Text("Voice CPR & accident assessment")}
+                    if(signals) Text("Flashlight: ${if(light)"on" else "unavailable"} • Vibration: ${if(vibration)"on" else "unavailable"}",color=Teal,fontSize=12.sp)
                 }
-            } else {
-                socket.close()
-                onError("No acknowledgement received from receiver")
-            }
-        } catch (e: Exception) {
-            onError(e.localizedMessage ?: "Connection failed")
-        }
-    }
-}
-
-@SuppressLint("MissingPermission")
-fun getFormattedDeviceName(device: BluetoothDevice): String {
-    val name = device.name
-    val address = device.address ?: "00:00:00:00:00"
-    val maskedAddress = if (address.length >= 8) "••:••:••:${address.takeLast(5)}" else "••:••:••:••:••"
-
-    val displayName = if (!name.isNullOrBlank()) {
-        name
-    } else {
-        "Unknown Bluetooth device ($maskedAddress)"
-    }
-
-    val typeLabel = when (device.bluetoothClass?.majorDeviceClass) {
-        BluetoothClass.Device.Major.PHONE -> "Phone"
-        BluetoothClass.Device.Major.AUDIO_VIDEO -> "Audio device"
-        BluetoothClass.Device.Major.COMPUTER -> "Computer"
-        else -> "Unknown"
-    }
-
-    return "$displayName [$typeLabel]"
-}
-
-@Composable
-fun MapScreenContent(currentLocation: String) {
-    val context = LocalContext.current
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(20.dp)
-            .verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
-    ) {
-        Text("GPS Location & Maps", fontSize = 24.sp, fontWeight = FontWeight.Bold)
-        Text("Accurate offline GPS coordinates and maps integration.", fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-            shape = RoundedCornerShape(16.dp)
-        ) {
-            Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("📍 Current Coordinates", fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                Text(currentLocation, fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurface)
-
-                Spacer(modifier = Modifier.height(8.dp))
-                Button(
-                    onClick = {
-                        val url = if (currentLocation.contains("https://maps.google.com")) {
-                            currentLocation.substringAfter("Maps: ").substringBefore("\n").ifBlank { "https://maps.google.com/?q=12.9716,77.5946" }
-                        } else {
-                            "https://maps.google.com/?q=12.9716,77.5946"
-                        }
-                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
-                        try { context.startActivity(intent) } catch (e: Exception) {}
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
-                ) {
-                    Icon(Icons.Filled.Place, contentDescription = null)
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Open in Maps")
+                "Rescue" -> {
+                    Text("Nearby rescue",fontSize=30.sp,fontWeight=FontWeight.Bold)
+                    Panel(Green) { Box(Modifier.fillMaxWidth().height(156.dp),contentAlignment=Alignment.Center){Canvas(Modifier.size(150.dp)){listOf(.2f,.34f,.47f).forEach{drawCircle(Teal.copy(alpha=.3f),radius=size.minDimension*it,style=Stroke(1.dp.toPx()))}};Column(horizontalAlignment=Alignment.CenterHorizontally){Text(mesh.connected.size.toString(),color=Teal,fontSize=44.sp,fontWeight=FontWeight.Bold);Text("VERIFIED PEERS",fontSize=10.sp)}};Text(mesh.status);Row{Button(onClick={startMesh()},enabled=!mesh.running){Text("Start")};TextButton(onClick={mesh.stop();peerRecipients=emptySet()}){Text("Stop")}};Text("Both phones must run GoldenMinute with Bluetooth and Wi-Fi on. Compare the code before accepting.",fontSize=12.sp,color=Muted) }
+                    mesh.discovered.forEach { (id,name) -> Panel { Text(name,fontWeight=FontWeight.Bold);Text(if(id in mesh.connected)"Verified connection" else "Discovered",color=Muted);OutlinedButton(onClick={mesh.connect(id)},enabled=id !in mesh.connected && id !in mesh.pending){Text("Connect")} } }
+                    if(active!=null && !silentIncident) OutlinedButton(onClick={active?.let{mesh.send(it)}},enabled=mesh.connected.isNotEmpty(),modifier=Modifier.fillMaxWidth()){Text("Retry SOS to verified peers")}
+                    mesh.incoming.forEach { incident -> Panel { Text(if(incident.demo)"TEST SOS RECEIVED" else "NEARBY SOS RECEIVED",color=Teal,fontWeight=FontWeight.Bold);Text(incident.description);Text(incident.location,fontSize=13.sp);if(!incident.demo) Button(onClick={open112()}){Text("Open 112 dialer")};OutlinedButton(onClick={if(incident.demo || !demo)mesh.send(incident) else notice="Disable training mode to forward a real alert."},enabled=mesh.connected.isNotEmpty()){Text("Forward to verified peers")} } }
                 }
-            }
-        }
-    }
-}
-
-@Composable
-fun FirstAidScreenContent() {
-    var selectedCategory by remember { mutableStateOf("CPR") }
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(20.dp)
-            .verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
-    ) {
-        Text("First Aid & CPR", fontSize = 24.sp, fontWeight = FontWeight.Bold)
-        Text("Offline step-by-step emergency medical guidance.", fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            listOf("CPR", "Bleeding", "Burns", "Choking").forEach { category ->
-                Button(
-                    onClick = { selectedCategory = category },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (selectedCategory == category) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant
-                    ),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text(category, fontSize = 12.sp)
+                "First Aid" -> {
+                    Text("Voice first aid",fontSize=30.sp,fontWeight=FontWeight.Bold)
+                    Panel(Green) { Text(if(aidStep==0)"Check the injured adult" else if(aidStep==1)"Monitor breathing" else "Adult CPR guidance",fontSize=21.sp,fontWeight=FontWeight.Bold);Text(steps[aidStep],fontSize=16.sp);Text(speech.status,color=Muted,fontSize=12.sp);Row{OutlinedButton(onClick={speech.speak(steps[aidStep])}){Text("Repeat voice")};TextButton(onClick={speech.stop()}){Text("Stop voice")}} }
+                    Button(onClick={open112()},modifier=Modifier.fillMaxWidth()){Text("Open 112 emergency dialer")}
+                    if(aidStep==0) { Text("Is the adult unresponsive AND not breathing normally (or only gasping)?",fontWeight=FontWeight.Bold);Button(onClick={aidStep=2},modifier=Modifier.fillMaxWidth()){Text("Yes — CPR guidance")};OutlinedButton(onClick={aidStep=1},modifier=Modifier.fillMaxWidth()){Text("No — monitor and follow dispatcher")} } else OutlinedButton(onClick={aidStep=0},modifier=Modifier.fillMaxWidth()){Text("Return to assessment")}
+                    Text("The phone cannot measure consciousness or breathing. If unsure, follow the emergency dispatcher. Adult guidance only.",color=Muted,fontSize=12.sp)
                 }
-            }
-        }
-
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-            shape = RoundedCornerShape(16.dp)
-        ) {
-            Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(
-                    text = when (selectedCategory) {
-                        "CPR" -> "Adult CPR Steps"
-                        "Bleeding" -> "Severe Bleeding Control"
-                        "Burns" -> "Thermal Burn Care"
-                        else -> "Choking / Heimlich Maneuver"
-                    },
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                Text(
-                    text = when (selectedCategory) {
-                        "CPR" -> "1. Check Responsiveness: Tap shoulders and ask 'Are you okay?'.\n2. Call 112 if unresponsive.\n3. Begin Chest Compressions: Push hard and fast (100-120 bpm) in the center of the chest.\n4. Give rescue breaths if trained."
-                        "Bleeding" -> "1. Apply direct pressure to the wound using a clean cloth or bandage.\n2. Maintain pressure continuously without lifting to check.\n3. Elevate injured area if possible.\n4. Seek professional medical help immediately."
-                        "Burns" -> "1. Cool the burn with cool (not cold) running water for 10-20 minutes.\n2. Remove jewelry or tight items before swelling occurs.\n3. Cover loosely with sterile non-stick bandage.\n4. Do not apply ice or butter."
-                        else -> "1. Stand behind the person and wrap arms around their waist.\n2. Make a fist and place it just above the navel.\n3. Grasp fist with other hand and press hard into abdomen with quick upward thrusts."
-                    },
-                    fontSize = 14.sp,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-            }
-        }
-    }
-}
-
-@Composable
-fun HistoryScreenContent(queuedSosStatus: String) {
-    var historyFilter by remember { mutableStateOf("All") } // "All", "Pending", "Sent", "Failed"
-
-    val sampleIncidents = remember(queuedSosStatus) {
-        val list = mutableListOf<Triple<String, String, String>>()
-        if (queuedSosStatus.isNotBlank()) {
-            list.add(Triple("Emergency Alert", "Just now • Offline", if (queuedSosStatus == "SENT") "Sent" else "Pending"))
-        }
-        list.add(Triple("Heart Problem", "10:32 AM • Oct 10, 2026", "Pending"))
-        list.add(Triple("Accident", "08:15 AM • Oct 9, 2026", "Sent"))
-        list.add(Triple("Breathing Issue", "06:20 PM • Oct 8, 2026", "Failed"))
-        list
-    }
-
-    val filtered = sampleIncidents.filter {
-        when (historyFilter) {
-            "Pending" -> it.third == "Pending"
-            "Sent" -> it.third == "Sent"
-            "Failed" -> it.third == "Failed"
-            else -> true
-        }
-    }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(20.dp)
-            .verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
-    ) {
-        Text("SOS Queue & Incident History", fontSize = 24.sp, fontWeight = FontWeight.Bold)
-        Text("Review past emergency incidents and delivery statuses.", fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            listOf("All", "Pending", "Sent", "Failed").forEach { filter ->
-                Button(
-                    onClick = { historyFilter = filter },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (historyFilter == filter) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant
-                    ),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text(filter, fontSize = 12.sp)
-                }
-            }
-        }
-
-        if (filtered.isEmpty()) {
-            Text("No incidents found for filter: $historyFilter", color = MaterialTheme.colorScheme.onSurfaceVariant)
-        } else {
-            filtered.forEach { incident ->
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-                    shape = RoundedCornerShape(16.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(16.dp).fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(incident.first, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                            Text(incident.second, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = when (incident.third) {
-                                "Sent" -> MaterialTheme.colorScheme.primaryContainer
-                                "Failed" -> MaterialTheme.colorScheme.errorContainer
-                                else -> MaterialTheme.colorScheme.secondaryContainer
+                else -> {
+                    Text("Emergency setup",fontSize=28.sp,fontWeight=FontWeight.Bold)
+                    Panel {
+                        Text("Emergency contacts (${savedContacts.size}/10)",fontSize=20.sp,fontWeight=FontWeight.Bold)
+                        Text("Each saved number receives the SOS separately. Use trusted, consenting contacts.",color=Muted,fontSize=13.sp)
+                        savedContacts.forEach { number ->
+                            Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
+                                Text(number,Modifier.weight(1f),fontWeight=FontWeight.Medium)
+                                TextButton(onClick={saveContacts(savedContacts.filterNot { it==number })},enabled=active==null && countdown<0){Text("Remove")}
                             }
-                        ) {
-                            Text(
-                                text = incident.third,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = when (incident.third) {
-                                    "Sent" -> MaterialTheme.colorScheme.onPrimaryContainer
-                                    "Failed" -> MaterialTheme.colorScheme.onErrorContainer
-                                    else -> MaterialTheme.colorScheme.onSecondaryContainer
-                                }
-                            )
                         }
+                        OutlinedTextField(value=contact,onValueChange={contact=it},label={Text("Phone number (e.g. +91…)")},singleLine=true,keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Phone),modifier=Modifier.fillMaxWidth())
+                        Button(onClick={
+                            val p=contact.trim().replace(Regex("[ ()-]"), "")
+                            when {
+                                !validPhone(p) -> notice="Enter a valid phone number including country code if needed."
+                                p in savedContacts -> notice="This number is already saved."
+                                savedContacts.size>=10 -> notice="Maximum 10 contacts."
+                                else -> { saveContacts(savedContacts+p); contact="" }
+                            }
+                        },enabled=active==null && countdown<0 && savedContacts.size<10,modifier=Modifier.fillMaxWidth()){Text("+ Add emergency contact")}
+                        Text("Automatic SMS requires SMS permission and cellular service. Network failures are queued for up to 24 hours. Delivery is not guaranteed.",fontSize=12.sp,color=Muted)
+                    }
+                    Panel { Button(onClick={permissionLauncher.launch(allPermissions)},modifier=Modifier.fillMaxWidth()){Text("Grant emergency permissions")};val epoch=permissionEpoch;Text("SMS: ${if(allowed(c,Manifest.permission.SEND_SMS))"allowed" else "not allowed"}\nPrecise location: ${if(allowed(c,Manifest.permission.ACCESS_FINE_LOCATION))"allowed" else "not allowed"}\nNearby: ${if(meshPermissionsGranted(c))"allowed" else "not allowed"}\nCamera: ${if(allowed(c,Manifest.permission.CAMERA))"allowed" else "not allowed"}",fontSize=13.sp);if(epoch>=0)Text("Turn on Bluetooth, Wi-Fi and Location before monitoring.",fontSize=12.sp,color=Muted) }
+                    Panel {
+                        Text("SMS readiness test", fontSize=20.sp, fontWeight=FontWeight.Bold)
+                        Text("Send a real, clearly labelled test message to the first saved contact. Ask for consent first. No emergency call or alarm is triggered. This test works even in Training Mode.", color=Muted, fontSize=13.sp)
+                        OutlinedButton(onClick={smsPermissionLauncher.launch(Manifest.permission.SEND_SMS)}, modifier=Modifier.fillMaxWidth()) { Text("Allow SMS permission") }
+                        Button(onClick={
+                            when {
+                                savedContacts.isEmpty() -> notice="Add at least one trusted contact first."
+                                !allowed(c,Manifest.permission.SEND_SMS) -> smsPermissionLauncher.launch(Manifest.permission.SEND_SMS)
+                                else -> sms.send(listOf(savedContacts.first()), "GoldenMinute TEST ONLY - no emergency. Please confirm receipt.",kind="Test",retry=false)
+                            }
+                        }, enabled=active==null && countdown<0, modifier=Modifier.fillMaxWidth()) { Text("Send real test SMS to first contact") }
+                        Text(sms.status, fontSize=13.sp)
+                        sms.results.forEach { (number,result) -> Text("$number: $result",fontSize=12.sp) }
+                        Text("If using two SIM cards, select a working default SMS SIM in your phone settings. Mobile data is not required, but cellular SMS service is.", color=Muted,fontSize=12.sp)
+                    }
+                    Panel { Row(verticalAlignment=Alignment.CenterVertically){Column(Modifier.weight(1f)){Text("Training mode",fontWeight=FontWeight.Bold);Text("Auto SOS simulated • explicit 112 button still opens real dialer",fontSize=12.sp,color=Muted)};Switch(checked=demo,enabled=countdown<0 && active==null,onCheckedChange={demo=it;prefs.edit().putBoolean("training_mode",it).apply();armed=false;stopSignals()})};Text("When disabled, auto SOS sends SMS to all saved contacts after 3 seconds. Manual SOS opens the emergency dialer. Motion detection can misfire. Use consenting contacts.",color=Muted,fontSize=12.sp) }
+                }
+            }
+        }
+    }
+    if(countdown>=0) AlertDialog(onDismissRequest={},title={Text(if(pendingIsDemo)"Training alert" else "Possible emergency")},text={Column(horizontalAlignment=Alignment.CenterHorizontally){Text(cause);Text(countdown.coerceAtLeast(0).toString(),fontSize=64.sp,color=Red,fontWeight=FontWeight.Bold);Text(if(silentIncident) "Discreet alert to trusted contacts only. Cancel if safe." else if(manualIncident) "Alerts contacts and opens 112 dialer. Cancel if safe." else "Are you safe? Cancel now if you do not need help.")}},confirmButton={Button(onClick={countdown=0}){Text("Need help")}},dismissButton={TextButton(onClick={cancel()}){Text("I am safe — cancel")}})
+    if(countdown<0) mesh.pending.entries.firstOrNull()?.let { (id,code)->AlertDialog(onDismissRequest={mesh.reject(id)},title={Text("Verify nearby responder")},text={Text("Compare code $code on both phones. Accept only a trusted connection.")},confirmButton={Button(onClick={mesh.accept(id)}){Text("Codes match")}},dismissButton={TextButton(onClick={mesh.reject(id)}){Text("Reject")}}) }
+    if(confirmCancelQueue) AlertDialog(onDismissRequest={confirmCancelQueue=false},title={Text("Cancel waiting SMS?")},text={Text("Unsent queued alerts will not be retried. Messages already submitted to Android cannot be recalled.")},confirmButton={Button(onClick={sms.cancelWaiting();confirmCancelQueue=false}){Text("Cancel waiting alerts")}},dismissButton={TextButton(onClick={confirmCancelQueue=false}){Text("Keep retrying")}})
+    if(notice.isNotBlank()) AlertDialog(onDismissRequest={notice=""},title={Text("GoldenMinute")},text={Text(notice)},confirmButton={TextButton(onClick={notice=""}){Text("OK")}})
+}
+
+class EmergencySpeech(context: Context) {
+    private val main = Handler(Looper.getMainLooper())
+    private var engine: TextToSpeech? = null
+    private var closed = false
+    private var utterance = ""
+    var ready by mutableStateOf(false)
+        private set
+    var speaking by mutableStateOf(false)
+        private set
+    var error by mutableStateOf("")
+        private set
+    val status: String get() = if (error.isNotBlank()) error else if (ready) "Offline voice ready" else "Preparing offline voice..."
+    init {
+        try {
+            engine = TextToSpeech(context) { result ->
+                main.post {
+                    if (!closed) {
+                        val t = engine
+                        if (result == TextToSpeech.SUCCESS && t != null) {
+                            try {
+                                val voices = t.voices.orEmpty().filter { !it.isNetworkConnectionRequired && it.locale.language in setOf("en", "te", "hi") && !it.features.orEmpty().contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED) }
+                                val voice = voices.firstOrNull { it.locale.language == "en" && it.locale.country == "IN" } ?: voices.firstOrNull { it.locale.language == "en" } ?: voices.firstOrNull()
+                                if (voice != null && t.setVoice(voice) == TextToSpeech.SUCCESS) {
+                                    t.setSpeechRate(0.92f)
+                                    t.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                                    t.setOnUtteranceProgressListener(object : android.speech.tts.UtteranceProgressListener() {
+                                        override fun onStart(utteranceId: String?) { main.post { if (!closed && utteranceId == utterance) speaking = true } }
+                                        override fun onDone(utteranceId: String?) { main.post { if (!closed && utteranceId == utterance) speaking = false } }
+                                        override fun onError(utteranceId: String?) { main.post { if (!closed && utteranceId == utterance) { speaking = false; error = "Voice playback failed. Read the instructions on screen." } } }
+                                    })
+                                    ready = true
+                                } else error = "Install an offline English, Telugu or Hindi voice in Android text-to-speech settings. Written guidance is available."
+                            } catch (_: Exception) { error = "Offline voice unavailable. Read the written instructions." }
+                        } else error = "Text-to-speech unavailable. Read the written instructions."
                     }
                 }
             }
+        } catch (_: Exception) { error = "Text-to-speech unavailable." }
+    }
+    fun speakLocalized(text: String, language: String) {
+        val t = engine ?: return
+        val voices = runCatching { t.voices.orEmpty() }.getOrDefault(emptySet())
+        val voice = voices.firstOrNull { it.locale.language == language && !it.isNetworkConnectionRequired && !it.features.orEmpty().contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED) }
+        if (voice == null || t.setVoice(voice) != TextToSpeech.SUCCESS) { stop(); error = "Offline voice for this language unavailable. Install it in Android TTS settings."; return }
+        speak(text, preserveVoice = true)
+    }
+    fun speak(text: String, preserveVoice: Boolean = false) {
+        if (!preserveVoice) {
+            val t = engine ?: return
+            val v = runCatching { t.voices.orEmpty().firstOrNull { it.locale.language == "en" && !it.isNetworkConnectionRequired && !it.features.orEmpty().contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED) } }.getOrNull()
+            if (v == null || t.setVoice(v) != TextToSpeech.SUCCESS) { stop(); error = "Offline English voice unavailable."; return }
+        }
+        if (!ready || closed) return
+        utterance = UUID.randomUUID().toString()
+        error = ""
+        speaking = true
+        if (engine?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utterance) != TextToSpeech.SUCCESS) {
+            speaking = false
+            error = "Could not play voice. Read the instructions on screen."
         }
     }
-}
-
-@Composable
-fun SettingsScreenContent(savedContactName: String, savedContactPhone: String, onEditContact: () -> Unit) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(20.dp)
-            .verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
-    ) {
-        Text("Settings & Emergency", fontSize = 24.sp, fontWeight = FontWeight.Bold)
-        Text("Manage emergency contacts, permissions, and app preferences.", fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-            shape = RoundedCornerShape(16.dp)
-        ) {
-            Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("📞 Emergency Contact", fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                Text(if (savedContactPhone.isBlank()) "No contact configured" else "$savedContactName ($savedContactPhone)", fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurface)
-                Button(
-                    onClick = onEditContact,
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary)
-                ) {
-                    Text("Configure Contact")
-                }
-            }
-        }
-
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-            shape = RoundedCornerShape(16.dp)
-        ) {
-            Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("ℹ️ App Information", fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                Text("GoldenMinute v1.0", fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text("Professional Emergency Copilot with Bluetooth Relay & 112 Dialing.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        }
-    }
+    fun speakHelp() = speak("Help! A person nearby may need emergency medical assistance. Please come if it is safe, and call one one two. Help! Please call emergency services.")
+    fun stop() { utterance = ""; engine?.stop(); speaking = false }
+    fun close() { closed = true; stop(); engine?.shutdown(); engine = null }
 }
